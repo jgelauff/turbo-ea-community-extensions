@@ -1,0 +1,37 @@
+{
+  "key": "local-jgelauff--archimate-import",
+  "name": "ArchiMate Import",
+  "version": "0.2.2",
+  "vendor": "Jos Gelauff",
+  "license": "MIT",
+  "homepage": "https://github.com/jgelauff/turbo-ea-archimate-import",
+  "summary": "Imports an ArchiMate® exchange file into Turbo EA with a metamodel check and a preview before applying.",
+  "description": "Reads an ArchiMate® Exchange File Format (XML) file, checks the element and relationship types against the ArchiMate® mapping in the Turbo EA metamodel, and shows a preview of what would be created, updated, skipped or conflicts. The admin selects the rows to apply; the import then runs through the extension data bridge in one audited batch that can be rolled back from the Audit log.\n\nFiles written by the ArchiMate® Export extension (with the re-import properties option) round-trip: the Turbo EA card id, card type, subtype, card fields, relationship type and hierarchy are read back from the tea-* properties, and the preview shows what changed since the export.\n\nThis page sits under Admin and needs the extension import permission. It never changes the metamodel: an ArchiMate® element type without a card type in the metamodel is reported as a conflict.",
+  "logo": "logo.png",
+  "core": {
+    "min": "2.244.0"
+  },
+  "sdk_version": "1.23",
+  "capabilities": [
+    "backend",
+    "frontend"
+  ],
+  "backend": {
+    "entrypoint": "turbo_ext_local_archimate_import.archimate_import:extension",
+    "wheels": [
+      "wheels/turbo_ext_local_archimate_import-0.2.2-py3-none-any.whl"
+    ]
+  },
+  "frontend": {
+    "entry": "frontend/entry.js"
+  },
+  "permissions": {
+    "ext.local-jgelauff--archimate-import.import": "Import an ArchiMate® exchange file into Turbo EA"
+  },
+  "grants": [
+    "core.cards.read",
+    "core.cards.write",
+    "core.users.read",
+    "core.stakeholders.write"
+  ]
+}
