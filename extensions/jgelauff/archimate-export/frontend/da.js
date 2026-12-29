@@ -1,14 +1,14 @@
 // Danske tekster. Bruges når Turbo EA står på dansk.
 export default {
-  "page.title": "ArchiMate-eksport",
+  "page.title": "ArchiMate®-eksport",
   "page.description":
-    "Eksporterer repositoryet til en ArchiMate-udvekslingsfil (.xml). " +
+    "Eksporterer repositoryet til en ArchiMate®-udvekslingsfil (.xml). " +
     "Tilknytningen af elementer og relationer kommer fra metamodellen.",
   "page.includeArchived": "Medtag arkiverede kort",
   "page.includeDiagrams": "Eksporter diagrammer som visninger",
-  "page.archimateOnly": "Kun diagrammer i ArchiMate-notation",
+  "page.archimateOnly": "Kun diagrammer i ArchiMate®-notation",
   "page.looseArchimate":
-    "Opret ArchiMate-elementer i eksporten for ArchiMate-former på diagrammer " +
+    "Opret ArchiMate®-elementer i eksporten for ArchiMate®-former på diagrammer " +
     "uden tilknytning til Turbo EA-kort",
   "page.download": "Hent XML",
   "page.downloading": "Arbejder…",
@@ -17,10 +17,17 @@ export default {
   "report.skipped": "Sprangte kort over",
   "report.unmappedCardTypes": "Ikke-mappede korttyper",
   "report.unmappedRelationTypes": "Ikke-mappede relationstyper",
+  "report.invalidRelationships": "Ugyldige relationer (skrevet som association)",
+  "report.asAssociation": "som association",
   "report.views": "Visninger",
   "report.viewNodes": "knuder",
   "report.viewConnections": "forbindelser",
   "report.viewLines": "løse linjer",
-  "report.looseArchimate": "løse ArchiMate-former",
-  "route.label": "ArchiMate-eksport",
+  "report.looseArchimate": "løse ArchiMate®-former",
+  "page.exportProperties": "Eksportér kortfelter som egenskaber",
+  "page.exportHierarchy": "Eksportér korthierarkiet som aggregeringsrelationer",
+  "report.hierarchy": "Hierarkirelationer",
+  "report.hierarchySkipped": "sprunget over",
+  "report.levelMismatch": "afvigelser i hierarkiniveau",
+  "route.label": "ArchiMate®-eksport",
 };
