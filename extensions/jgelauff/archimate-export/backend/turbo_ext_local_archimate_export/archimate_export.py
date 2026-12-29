@@ -32,6 +32,8 @@ from app.services.extensions.sdk import (
     require_permission,
 )
 
+from . import archimate_matrix as matrix
+
 KEY = "local-jgelauff--archimate-export"
 EXPORT = f"ext.{KEY}.export"
 
@@ -63,6 +65,60 @@ _CARD_RE = re.compile(r"[0-9a-fA-F-]{36}")
 
 CARD_LINK_PROP_ID = "prop-turboea-card"
 CARD_LINK_PROP_NAME = "Turbo EA card"
+
+# --- Card and relationship properties for re-import (since 0.7.0) -------------
+#
+# With ``export_properties`` every element and relationship also carries the
+# fields needed to rebuild the card from the file: the card type and subtype
+# (the xsi:type alone is lossy), status, alias, parent link, lifecycle dates,
+# the card type's own fields (one property per field key, typed as the field
+# is), the card's tags and its stakeholder roles. A relationship gets its
+# relation type, its own attributes and its lifecycle dates.
+#
+# Property identifiers are prefixed and stable:
+#   tea-card-type, tea-subtype, tea-status, tea-alias, tea-parent,
+#   tea-parent-label, tea-lifecycle-<phase>, tea-attr-<field-key>, tea-tag,
+#   tea-stakeholder, tea-relation-type, tea-rel-attr-<field-key>,
+#   tea-rel-lifecycle-<phase>, and tea-export-version on the model itself.
+# Derived, read-only fields (hierarchyLevel, capabilityLevel) are NOT exported:
+# they follow from parent_id and Turbo EA recomputes them on every write.
+
+EXPORT_VERSION = "0.8.2"
+
+P_TEA_CARD_TYPE = "tea-card-type"
+P_TEA_SUBTYPE = "tea-subtype"
+P_TEA_STATUS = "tea-status"
+P_TEA_ALIAS = "tea-alias"
+P_TEA_PARENT = "tea-parent"
+P_TEA_PARENT_LABEL = "tea-parent-label"
+P_TEA_TAG = "tea-tag"
+P_TEA_STAKEHOLDER = "tea-stakeholder"
+P_TEA_REL_TYPE = "tea-relation-type"
+P_TEA_EXPORT_VERSION = "tea-export-version"
+
+LIFECYCLE_PHASES = ("plan", "phaseIn", "active", "phaseOut", "endOfLife")
+
+# Turbo EA field type -> ArchiMate property data type (string, boolean,
+# currency, date, time, number).
+_FIELD_PROP_TYPE: dict[str, str] = {
+    "single_select": "string",
+    "multiple_select": "string",
+    "text": "string",
+    "multiline_text": "string",
+    "url": "string",
+    "number": "number",
+    "percentage": "number",
+    "cost": "currency",
+    "boolean": "boolean",
+    "date": "date",
+}
+
+# Hierarchy: the card's parent_id becomes an ArchiMate Aggregation relationship
+# (parent -> child) unless an Aggregation/Composition between the same pair is
+# already exported from the relations. Work packages (and nothing else by
+# default) describe containment, but Aggregation is the portable choice; the
+# exchange format has both types.
+HIERARCHY_RELATIONSHIP = "Aggregation"
 
 # --- ArchiMate stencils on a DrawIO canvas ------------------------------------
 #
@@ -217,6 +273,338 @@ def _add_card_link_property(
         props, "property", {"propertyDefinitionRef": CARD_LINK_PROP_ID}
     )
     ET.SubElement(prop, "value").text = _card_link(base_url, card_id)
+
+
+# --- properties for re-import (since 0.7.0) ---------------------------------
+
+class _PropDefs:
+    """The <propertyDefinitions> of the export, collected as they are used."""
+
+    def __init__(self) -> None:
+        self.defs: dict[str, tuple[str, str]] = {}
+
+    def ensure(self, identifier: str, name: str, ptype: str = "string") -> str:
+        if identifier not in self.defs:
+            self.defs[identifier] = (name, ptype)
+        return identifier
+
+    def write(self, model: ET.Element) -> None:
+        if not self.defs:
+            return
+        defs_el = model.find("propertyDefinitions")
+        if defs_el is None:
+            defs_el = ET.SubElement(model, "propertyDefinitions")
+        for identifier, (name, ptype) in self.defs.items():
+            pd = ET.SubElement(
+                defs_el,
+                "propertyDefinition",
+                {"identifier": identifier, "type": ptype},
+            )
+            ET.SubElement(pd, "name").text = name
+
+
+def _prop_value_text(value: Any) -> str | None:
+    """One property value as text, or None when the value means 'no value'."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return str(int(value)) if value.is_integer() else repr(value)
+    if isinstance(value, (int,)):
+        return str(value)
+    text = str(value)
+    return text if text != "" else None
+
+
+def _add_property(element: ET.Element, ref: str, values: list[str]) -> None:
+    """<properties><property propertyDefinitionRef=…><value>…</value>.
+
+    The exchange XSD wants <properties> after <name>/<documentation>. Several
+    <value> children are allowed (multiple_select fields, repeated tags).
+    """
+    if not values:
+        return
+    props = element.find("properties")
+    if props is None:
+        props = ET.SubElement(element, "properties")
+    prop = ET.SubElement(props, "property", {"propertyDefinitionRef": ref})
+    for v in values:
+        ET.SubElement(prop, "value").text = v
+
+
+def _add_property_values(
+    element: ET.Element, props: list[tuple[str, list[str]]]
+) -> None:
+    """Add several properties in order to one element."""
+    for ref, values in props:
+        _add_property(element, ref, values)
+
+
+def _prop_values(value: Any) -> list[str]:
+    """A field value as one or more property value strings.
+
+    A multiple_select is a list and becomes several <value> children; an
+    empty list, None or an empty string yields no value at all (absent, not
+    empty: an import writes only the properties that are there).
+    """
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        out: list[str] = []
+        for item in value:
+            text = _prop_value_text(item)
+            if text is not None:
+                out.append(text)
+        return out
+    text = _prop_value_text(value)
+    return [text] if text is not None else []
+
+
+def _field_map(
+    card_types: dict[str, dict[str, Any]],
+) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, dict[str, Any]]]:
+    """(type key, field key) -> field definition, and field key -> first seen.
+
+    A field key is scoped to its card type; the same key on two types may
+    label differently (``maturity``). The property identifier is per key, so
+    the definition (name, data type) is the first occurrence's.
+    """
+    by_type: dict[tuple[str, str], dict[str, Any]] = {}
+    first: dict[str, dict[str, Any]] = {}
+    for type_key, t in card_types.items():
+        for section in t.get("fields_schema") or []:
+            for field in (section or {}).get("fields") or []:
+                key = field.get("key")
+                if not key:
+                    continue
+                by_type[(type_key, str(key))] = field
+                first.setdefault(str(key), field)
+    return by_type, first
+
+
+def _attr_prop_id(field_key: str) -> str:
+    return f"tea-attr-{field_key}"
+
+
+def _rel_attr_prop_id(field_key: str) -> str:
+    return f"tea-rel-attr-{field_key}"
+
+
+def _field_prop_type(field: dict[str, Any] | None) -> str:
+    if not field:
+        return "string"
+    return _FIELD_PROP_TYPE.get(str(field.get("type") or ""), "string")
+
+
+def _card_property_pairs(
+    card: Any,
+    defs: _PropDefs,
+    type_fields: dict[tuple[str, str], dict[str, Any]],
+    field_first: dict[str, dict[str, Any]],
+) -> list[tuple[str, list[str]]]:
+    """All properties of one element for the re-import export (since 0.7.0).
+
+    Order: identity (card type, subtype), card meta (status, alias, parent),
+    lifecycle dates, the card type's own fields, tags and stakeholders. The
+    read-only derived fields (hierarchyLevel, capabilityLevel) stay out: they
+    follow from parent_id and Turbo EA recomputes them on every write.
+    """
+    ctype = str(_attr(card, "type") or "")
+    pairs: list[tuple[str, list[str]]] = []
+
+    def add(ref: str, values: list[str]) -> None:
+        if values:
+            pairs.append((ref, values))
+
+    defs.ensure(P_TEA_CARD_TYPE, "Turbo EA card type", "string")
+    add(P_TEA_CARD_TYPE, [ctype] if ctype else [])
+    subtype = _attr(card, "subtype")
+    if subtype:
+        defs.ensure(P_TEA_SUBTYPE, "Turbo EA subtype", "string")
+        add(P_TEA_SUBTYPE, [str(subtype)])
+    status = _attr(card, "status")
+    if status:
+        defs.ensure(P_TEA_STATUS, "Turbo EA status", "string")
+        add(P_TEA_STATUS, [str(status)])
+    alias = _attr(card, "alias")
+    if alias:
+        defs.ensure(P_TEA_ALIAS, "Turbo EA alias", "string")
+        add(P_TEA_ALIAS, [str(alias)])
+    parent = _attr(card, "parent_id")
+    if parent:
+        defs.ensure(P_TEA_PARENT, "Turbo EA parent", "string")
+        add(P_TEA_PARENT, [str(parent)])
+    parent_label = _attr(card, "parent_label")
+    if parent_label:
+        defs.ensure(P_TEA_PARENT_LABEL, "Turbo EA parent label", "string")
+        add(P_TEA_PARENT_LABEL, [str(parent_label)])
+
+    lifecycle = _attr(card, "lifecycle") or {}
+    if isinstance(lifecycle, dict):
+        for phase in LIFECYCLE_PHASES:
+            raw = lifecycle.get(phase)
+            if raw:
+                pid = f"tea-lifecycle-{phase}"
+                defs.ensure(pid, f"Turbo EA lifecycle {phase}", "date")
+                add(pid, [str(raw)])
+
+    attributes = _attr(card, "attributes") or {}
+    if isinstance(attributes, dict):
+        for key in sorted(attributes):
+            field = type_fields.get((ctype, key))
+            if field is not None and field.get("readonly"):
+                continue  # hierarchyLevel / capabilityLevel: derived
+            if key in ("hierarchyLevel", "capabilityLevel"):
+                continue
+            values = _prop_values(attributes[key])
+            if not values:
+                continue  # absent, not empty: no definition, no property
+            first = field or field_first.get(key)
+            pid = _attr_prop_id(key)
+            defs.ensure(
+                pid,
+                str((first or {}).get("label") or key),
+                _field_prop_type(first),
+            )
+            add(pid, values)
+
+    tags = _attr(card, "tags") or []
+    tag_names = [
+        str(t.get("name")) if isinstance(t, dict) else str(t)
+        for t in tags
+        if t
+    ]
+    if tag_names:
+        defs.ensure(P_TEA_TAG, "Turbo EA tag", "string")
+        add(P_TEA_TAG, tag_names)
+
+    stakeholders = _attr(card, "stakeholders") or []
+    stake_lines: list[str] = []
+    for s in stakeholders:
+        if not isinstance(s, dict):
+            continue
+        role = s.get("role")
+        who = s.get("user_email") or s.get("user_id") or s.get("email") or s.get("user")
+        if role and who:
+            stake_lines.append(f"{who}={role}")
+    if stake_lines:
+        defs.ensure(P_TEA_STAKEHOLDER, "Turbo EA stakeholder", "string")
+        add(P_TEA_STAKEHOLDER, stake_lines)
+    return pairs
+
+
+def _relation_property_pairs(
+    rel: Any,
+    defs: _PropDefs,
+    relation_types: dict[str, dict[str, Any]],
+) -> list[tuple[str, list[str]]]:
+    """Properties of one relationship for the re-import export (since 0.7.0):
+    the relation type key (xsi:type alone is lossy), its own attributes and
+    the lifecycle dates of the link.
+    """
+    rtype = str(_attr(rel, "type") or "")
+    rt = relation_types.get(rtype, {})
+    pairs: list[tuple[str, list[str]]] = []
+
+    def add(ref: str, values: list[str]) -> None:
+        if values:
+            pairs.append((ref, values))
+
+    defs.ensure(P_TEA_REL_TYPE, "Turbo EA relation type", "string")
+    add(P_TEA_REL_TYPE, [rtype] if rtype else [])
+
+    schema = {
+        str(f.get("key")): f
+        for f in (rt.get("attributes_schema") or [])
+        if isinstance(f, dict) and f.get("key")
+    }
+    attributes = _attr(rel, "attributes") or {}
+    if isinstance(attributes, dict):
+        for key in sorted(attributes):
+            values = _prop_values(attributes[key])
+            if not values:
+                continue
+            field = schema.get(key)
+            pid = _rel_attr_prop_id(key)
+            defs.ensure(
+                pid,
+                str((field or {}).get("label") or key),
+                _field_prop_type(field),
+            )
+            add(pid, values)
+
+    lifecycle = _attr(rel, "lifecycle") or {}
+    if isinstance(lifecycle, dict):
+        for phase in LIFECYCLE_PHASES:
+            raw = lifecycle.get(phase)
+            if raw:
+                pid = f"tea-rel-lifecycle-{phase}"
+                defs.ensure(pid, f"Turbo EA relation lifecycle {phase}", "date")
+                add(pid, [str(raw)])
+    return pairs
+
+
+def _hierarchy_depths(cards: list[Any]) -> dict[str, int]:
+    """Computed depth per card id (1 = root), guarding against cycles."""
+    parent_of: dict[str, str | None] = {}
+    for card in cards:
+        cid = _attr(card, "id")
+        if cid is None:
+            continue
+        pid = _attr(card, "parent_id")
+        parent_of[str(cid)] = str(pid) if pid else None
+
+    depths: dict[str, int] = {}
+
+    def depth(cid: str, seen: frozenset[str]) -> int:
+        if cid in depths:
+            return depths[cid]
+        parent = parent_of.get(cid)
+        if parent is None or parent == cid or parent in seen or parent not in parent_of:
+            depths[cid] = 1
+            return 1
+        value = depth(parent, seen | {cid}) + 1
+        depths[cid] = value
+        return value
+
+    for cid in parent_of:
+        depth(cid, frozenset())
+    return depths
+
+
+def _hierarchy_links(
+    cards: list[Any],
+    exported: set[str],
+) -> tuple[list[tuple[str, str, str]], dict[str, int]]:
+    """[(parent id, child id, name)] for exported cards with an exported parent.
+
+    Ordered root to leaf on (hierarchyLevel, name) so the file reads as a tree.
+    """
+    def sort_key(card: Any) -> tuple[int, str]:
+        attrs = _attr(card, "attributes") or {}
+        try:
+            level = int(attrs.get("hierarchyLevel") or 0)
+        except (TypeError, ValueError):
+            level = 0
+        return (level, str(_attr(card, "name") or ""))
+
+    links: list[tuple[str, str, str]] = []
+    skipped = {"parent_missing": 0, "self": 0}
+    for card in sorted(cards, key=sort_key):
+        cid = str(_attr(card, "id") or "")
+        parent = _attr(card, "parent_id")
+        if not parent or cid not in exported:
+            continue
+        parent = str(parent)
+        if parent == cid:
+            skipped["self"] += 1
+            continue
+        if parent not in exported:
+            skipped["parent_missing"] += 1
+            continue
+        links.append((parent, cid, str(_attr(card, "parent_label") or "")))
+    return links, skipped
 
 
 def _style_dict(style: str) -> dict[str, str]:
@@ -721,6 +1109,8 @@ def build_model(
     diagrams_loose_archimate: bool = False,
     base_url: str = "",
     card_link_property: bool = True,
+    export_properties: bool = False,
+    export_hierarchy: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """Build the XML. Returns (xml, report); the report counts and reports gaps.
 
@@ -729,6 +1119,17 @@ def build_model(
     ``<base_url>/cards/<card-id>``. ``base_url`` is the Turbo EA origin the
     frontend sends along (window.location.origin); empty gives the relative
     path ``/cards/<card-id>``.
+
+    Since 0.7.0, with ``export_properties`` every element and relationship also
+    carries the properties needed to rebuild the card from the file (card type,
+    subtype, status, parent link, lifecycle dates, the card type's own fields,
+    tags, stakeholders; on relationships the relation type, its attributes and
+    lifecycle) and the model carries ``tea-export-version``.
+
+    With ``export_hierarchy`` the card hierarchy (``parent_id``) becomes
+    Aggregation (or Composition for WorkPackage) relationships from parent to
+    child, unless an Aggregation/Composition between the same pair is already
+    exported from the relations.
     """
     model = ET.Element(
         "model",
@@ -740,8 +1141,20 @@ def build_model(
     )
     ET.SubElement(model, "name").text = name or "Turbo EA export"
 
+    defs = _PropDefs()
+    if export_properties:
+        defs.ensure(P_TEA_EXPORT_VERSION, "Turbo EA export version", "string")
+        model_props = ET.SubElement(model, "properties")
+        prop = ET.SubElement(
+            model_props, "property", {"propertyDefinitionRef": P_TEA_EXPORT_VERSION}
+        )
+        ET.SubElement(prop, "value").text = EXPORT_VERSION
+
+    type_fields, field_first = _field_map(card_types)
+
     elements = ET.SubElement(model, "elements")
     exported: set[str] = set()
+    exported_type: dict[str, str] = {}
     unmapped_types: set[str] = set()
     for card in cards:
         ctype = _attr(card, "type") or ""
@@ -761,11 +1174,25 @@ def build_model(
             ET.SubElement(el, "documentation").text = str(_attr(card, "description"))
         if card_link_property:
             _add_card_link_property(el, base_url, card_id)
+        if export_properties:
+            _add_property_values(
+                el,
+                _card_property_pairs(card, defs, type_fields, field_first),
+            )
         exported.add(card_id)
+        exported_type[card_id] = type_name
 
     rels = ET.SubElement(model, "relationships")
     unmapped_relations: set[str] = set()
     count_rels = 0
+    # (Aggregation|Composition) pairs already in <relationships>, either way
+    # round: the hierarchy export must not draw a second diamond over them.
+    structural_pairs: set[frozenset[str]] = set()
+    # Relationships whose metamodel mapping is not allowed by the ArchiMate
+    # matrix for the element types the cards map to: counted and reported,
+    # and written as Association instead (see archimate_matrix.py).
+    invalid_count = 0
+    invalid_detail: dict[tuple[str, str, str, str], int] = {}
     for rel in relations:
         rtype = _attr(rel, "type") or ""
         rel_name, inverse = _rel_relationship(relation_types.get(rtype, {}))
@@ -778,6 +1205,19 @@ def build_model(
             continue  # card not exported (e.g. hidden type or archived)
         if inverse:
             source, target = target, source
+        wanted = rel_name
+        source_type = exported_type.get(source)
+        target_type = exported_type.get(target)
+        if not matrix.is_valid(source_type, target_type, wanted):
+            replacement = matrix.fallback_relationship(source_type, target_type, wanted)
+            invalid_count += 1
+            key = (wanted, replacement or "", source_type or "", target_type or "")
+            invalid_detail[key] = invalid_detail.get(key, 0) + 1
+            if replacement is None:
+                # No allowed relationship exists for this pair at all:
+                # leaving it out keeps the model valid.
+                continue
+            rel_name = replacement
         rel_el = ET.SubElement(
             rels,
             "relationship",
@@ -789,17 +1229,106 @@ def build_model(
             },
         )
         ET.SubElement(rel_el, "name").text = str(_attr(rel, "description") or "")
+        if export_properties:
+            _add_property_values(rel_el, _relation_property_pairs(rel, defs, relation_types))
+        if rel_name in ("Aggregation", "Composition"):
+            structural_pairs.add(frozenset((source, target)))
         count_rels += 1
+
+    hierarchy_report: dict[str, Any] | None = None
+    if export_hierarchy:
+        links, skipped = _hierarchy_links(cards, exported)
+        depths = _hierarchy_depths(cards)
+        count_hierarchy = 0
+        skipped["already_related"] = 0
+        skipped["grouping"] = 0
+        # A note on the report: stored hierarchyLevel versus the depth the
+        # parent chain gives (a stale read-only value means a missed backfill).
+        mismatches = 0
+        for card in cards:
+            cid = _attr(card, "id")
+            if cid is None or str(cid) not in exported:
+                continue
+            attrs = _attr(card, "attributes") or {}
+            stored = attrs.get("hierarchyLevel") if isinstance(attrs, dict) else None
+            if stored is None:
+                continue
+            try:
+                if int(stored) != depths.get(str(cid), 1):
+                    mismatches += 1
+            except (TypeError, ValueError):
+                mismatches += 1
+
+        parent_of = {str(_attr(c, "id")): str(_attr(c, "parent_id") or "") or None for c in cards}
+
+        def closes_cycle(parent: str, child: str) -> bool:
+            seen: set[str] = set()
+            node: str | None = parent
+            while node and node not in seen:
+                if node == child:
+                    return True
+                seen.add(node)
+                node = parent_of.get(node)
+            return False
+
+        skipped["cycle"] = 0
+        skipped["invalid_relationship"] = 0
+        for parent, child, label in links:
+            if closes_cycle(parent, child):
+                skipped["cycle"] += 1
+                continue
+            pair = frozenset((parent, child))
+            if pair in structural_pairs:
+                skipped["already_related"] += 1
+                continue
+            parent_type = exported_type.get(parent)
+            child_type = exported_type.get(child)
+            if "Grouping" in (parent_type, child_type):
+                # Grouping is ArchiMate's visual grouping: an aggregation to
+                # or from it is not a structural relation Archi accepts.
+                skipped["grouping"] += 1
+                continue
+            rel_type = (
+                "Composition" if parent_type == "WorkPackage" else HIERARCHY_RELATIONSHIP
+            )
+            if not matrix.is_valid(parent_type, child_type, rel_type):
+                # The card hierarchy says part-of, but the element types the
+                # cards map to do not allow that relationship in the ArchiMate
+                # matrix (e.g. BusinessActor -> Location for an Organization
+                # with a region subtype). No Association substitute: that
+                # would turn "part of" into "is associated with".
+                skipped["invalid_relationship"] += 1
+                continue
+            rel_el = ET.SubElement(
+                rels,
+                "relationship",
+                {
+                    "identifier": f"hier-{parent}-{child}",
+                    "source": f"id-{parent}",
+                    "target": f"id-{child}",
+                    f"{{{XSI_NS}}}type": rel_type,
+                },
+            )
+            ET.SubElement(rel_el, "name").text = label
+            count_hierarchy += 1
+
+        hierarchy_report = {
+            "relationships": count_hierarchy,
+            "skipped": sum(skipped.values()),
+            "skipped_detail": skipped,
+            "level_mismatch": mismatches,
+        }
 
     view_report: dict[str, Any] | None = None
     if card_link_property and exported:
-        prop_defs = ET.SubElement(model, "propertyDefinitions")
-        pd = ET.SubElement(
-            prop_defs,
-            "propertyDefinition",
-            {"identifier": CARD_LINK_PROP_ID, "type": "string"},
-        )
-        ET.SubElement(pd, "name").text = CARD_LINK_PROP_NAME
+        defs.ensure(CARD_LINK_PROP_ID, CARD_LINK_PROP_NAME, "string")
+    # The exchange XSD orders the model children: properties, metadata,
+    # elements, relationships, organizations, propertyDefinitions and, in the
+    # Diagram extension, views. So propertyDefinitions comes before <views>;
+    # otherwise Archi rejects the file with "Invalid content was found starting
+    # with element 'propertyDefinitions'".
+    if defs.defs:
+        defs.write(model)
     if include_diagrams:
         rel_dicts = [
             {
@@ -828,6 +1357,29 @@ def build_model(
         "unmapped_card_types": sorted(unmapped_types),
         "unmapped_relation_types": sorted(unmapped_relations),
     }
+    if invalid_count:
+        skipped_invalid = sum(v for k, v in invalid_detail.items() if k[1] == "")
+        report["invalid_relationships"] = {
+            "count": invalid_count,
+            "replaced": invalid_count - skipped_invalid,
+            "skipped": skipped_invalid,
+            "detail": [
+                {
+                    "relationship": wanted,
+                    "replacement": replacement or None,
+                    "source_type": source_type,
+                    "target_type": target_type,
+                    "count": n,
+                }
+                for (wanted, replacement, source_type, target_type), n in sorted(
+                    invalid_detail.items(), key=lambda kv: (-kv[1], kv[0])
+                )
+            ],
+        }
+    if export_properties:
+        report["property_definitions"] = len(defs.defs)
+    if hierarchy_report is not None:
+        report["hierarchy"] = hierarchy_report
     if view_report is not None:
         report["views"] = view_report
     return xml, report
@@ -841,6 +1393,10 @@ class ExportRequest(BaseModel):
     diagrams_archimate_only: bool = False
     diagrams_loose_archimate: bool = False
     card_link_property: bool = True
+    # 0.7.0: card/relationship properties for a re-import module.
+    export_properties: bool = False
+    # 0.7.0: the card hierarchy as Aggregation/Composition relationships.
+    export_hierarchy: bool = False
     # The Turbo EA origin the frontend is loaded from (window.location.origin),
     # used to build the absolute card link in the property value.
     base_url: str = ""
@@ -883,6 +1439,8 @@ async def export_archimate(
         diagrams_loose_archimate=body.diagrams_loose_archimate,
         base_url=body.base_url,
         card_link_property=body.card_link_property,
+        export_properties=body.export_properties,
+        export_hierarchy=body.export_hierarchy,
     )
     return {
         "filename": "turbo-ea-archimate-exchange.xml",
@@ -910,7 +1468,7 @@ class ArchimateExportExtension:
         return router
 
     def get_permissions(self) -> dict[str, str]:
-        return {EXPORT: "Export the repository to ArchiMate Exchange"}
+        return {EXPORT: "Export the repository to ArchiMate® Exchange"}
 
     def get_migrations(self) -> list[ExtensionMigration]:
         return []

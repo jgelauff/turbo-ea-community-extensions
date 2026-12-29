@@ -20,6 +20,8 @@ function ArchimateExportPage() {
   const [includeDiagrams, setIncludeDiagrams] = React.useState(false);
   const [archimateOnly, setArchimateOnly] = React.useState(false);
   const [looseArchimate, setLooseArchimate] = React.useState(false);
+  const [exportProperties, setExportProperties] = React.useState(false);
+  const [exportHierarchy, setExportHierarchy] = React.useState(false);
 
   const run = async () => {
     setBusy(true);
@@ -47,6 +49,8 @@ function ArchimateExportPage() {
         include_diagrams: includeDiagrams,
         diagrams_archimate_only: archimateOnly,
         diagrams_loose_archimate: looseArchimate,
+        export_properties: exportProperties,
+        export_hierarchy: exportHierarchy,
         // Every element gets a property with the link to its Turbo EA card;
         // the origin of this page is the base of that link.
         card_link_property: true,
@@ -111,7 +115,9 @@ function ArchimateExportPage() {
       option(includeArchived, setIncludeArchived, "page.includeArchived", false, false),
       option(includeDiagrams, setIncludeDiagrams, "page.includeDiagrams", false, false),
       option(archimateOnly, setArchimateOnly, "page.archimateOnly", true, !includeDiagrams),
-      option(looseArchimate, setLooseArchimate, "page.looseArchimate", true, !includeDiagrams)
+      option(looseArchimate, setLooseArchimate, "page.looseArchimate", true, !includeDiagrams),
+      option(exportProperties, setExportProperties, "page.exportProperties", false, false),
+      option(exportHierarchy, setExportHierarchy, "page.exportHierarchy", false, false)
     ),
     h(
       mui.Box,
@@ -137,6 +143,27 @@ function ArchimateExportPage() {
           (report.unmapped_relation_types.length
             ? " · " + t("report.unmappedRelationTypes") + ": " +
               report.unmapped_relation_types.join(", ")
+            : "") +
+          (report.invalid_relationships
+            ? " · " + t("report.invalidRelationships") + ": " +
+              report.invalid_relationships.count +
+              (report.invalid_relationships.replaced
+                ? " (" + t("report.asAssociation") + ": " +
+                  report.invalid_relationships.replaced + ")"
+                : "") +
+              (report.invalid_relationships.skipped
+                ? " (" + t("report.hierarchySkipped") + ": " +
+                  report.invalid_relationships.skipped + ")"
+                : "")
+            : "") +
+          (report.hierarchy
+            ? " · " + t("report.hierarchy") + ": " + report.hierarchy.relationships +
+              (report.hierarchy.skipped
+                ? " (" + t("report.hierarchySkipped") + ": " + report.hierarchy.skipped + ")"
+                : "") +
+              (report.hierarchy.level_mismatch
+                ? " · " + t("report.levelMismatch") + ": " + report.hierarchy.level_mismatch
+                : "")
             : "") +
           (report.views
             ? " · " + t("report.views") + ": " + report.views.views +
@@ -166,7 +193,7 @@ window.TurboEA.register(KEY, {
       label: translate(BUNDLES[routeLang], "route.label"),
       icon: "account_tree",
       permission: "ext." + KEY + ".export",
-      navGroup: "reports",
+      navGroup: "admin",
       component: ArchimateExportPage,
     },
   ],
